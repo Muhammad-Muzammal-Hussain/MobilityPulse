@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mobilitypulse"
+version = "0.1.0"
+description = "Reproducible mobility data quality and hourly taxi pickup analytics"
+requires-python = ">=3.10"
+dependencies = ["pyarrow>=15,<26"]
+
+[project.scripts]
+mobilitypulse = "mobilitypulse.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
