@@ -1,4 +1,4 @@
-"""Phase 1: a deterministic, auditable batch pipeline for NYC TLC-style trip records.
+"""A deterministic, auditable batch pipeline for NYC TLC-style trip records.
 
 The source is preserved as-is, valid rows are normalised, invalid records receive
 explicit reasons, and hourly pickup aggregates are reconciled with the valid rows.
@@ -63,8 +63,17 @@ def zone_ids(path: Path) -> set[int]:
         if "LocationID" not in (reader.fieldnames or []):
             raise ValueError("Zone lookup needs the LocationID column")
         ids: set[int] = set()
+        seen: set[int] = set()
         for row in reader:
-            ids.add(int(row["LocationID"]))
+            location = parse_zone(row["LocationID"])
+            if location is None or location in seen:
+                raise ValueError("Zone lookup contains invalid or duplicate LocationID")
+            seen.add(location)
+            # Known lookup IDs can represent unknown/unassigned locations.
+            labels = {(row.get(k) or "").strip().casefold() for k in ("Borough", "Zone")}
+            if labels & {"unknown", "n/a", "na", "not assigned", "unassigned"}:
+                continue
+            ids.add(location)
     if not ids:
         raise ValueError("Zone lookup cannot be empty")
     return ids
@@ -96,7 +105,7 @@ def parse_zone(value: Any) -> int | None:
     return int(number)
 
 
-def normalize(row: dict[str, Any], index: int, zones: set[int]) -> tuple[dict | None, list[str]]:
+def normalize(row: dict[str, Any], index: int, zones: set[int], expected_month: str | None = None) -> tuple[dict | None, list[str]]:
     """Apply a transparent analytical eligibility contract, not claims about fraud."""
     pickup = parse_datetime(row.get("tpep_pickup_datetime"))
     dropoff = parse_datetime(row.get("tpep_dropoff_datetime"))
@@ -109,6 +118,8 @@ def normalize(row: dict[str, Any], index: int, zones: set[int]) -> tuple[dict | 
         errors.append("invalid_pickup_datetime")
     if dropoff is None:
         errors.append("invalid_dropoff_datetime")
+    if pickup is not None and expected_month and pickup.strftime("%Y-%m") != expected_month:
+        errors.append("pickup_outside_requested_month")
     if pickup is not None and dropoff is not None and dropoff <= pickup:
         errors.append("non_positive_duration")
     if pu not in zones:
@@ -139,7 +150,8 @@ def json_write(path: Path, obj: Any) -> None:
     path.write_text(json.dumps(obj, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
 
 
-def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) -> Path:
+def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str, expected_month: str | None = None,
+                 source_provenance: dict | None = None) -> Path:
     """Publish a versioned run only after successful validation and reconciliation.
 
     Repeated identical input+lookup+version+source_kind yields the same immutable
@@ -152,7 +164,8 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
     source_hash = sha256(source)
     lookup_hash = sha256(lookup)
     run_id = hashlib.sha256(
-        f"{__version__}:{source_kind}:{source_hash}:{lookup_hash}".encode()
+        json.dumps([__version__, source_kind, source_hash, lookup_hash,
+                    expected_month, source_provenance], sort_keys=True).encode()
     ).hexdigest()[:20]
     output.mkdir(parents=True, exist_ok=True)
     target = output / run_id
@@ -165,7 +178,6 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
                 raise RuntimeError(f"Previously published artifact integrity check failed: {relative}")
         return target
 
-    zones = zone_ids(lookup)
     with tempfile.TemporaryDirectory(prefix=".staging-", dir=output) as temp:
         staging = Path(temp)
         for directory in ("bronze", "silver", "quarantine", "gold"):
@@ -175,6 +187,7 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
         shutil.copyfile(lookup, staging / "bronze" / "zones.csv")
         if sha256(bronze) != source_hash or sha256(staging / "bronze" / "zones.csv") != lookup_hash:
             raise RuntimeError("Source changed during ingestion")
+        zones = zone_ids(staging / "bronze" / "zones.csv")
         counts: Counter[tuple[str, int]] = Counter()
         reasons: Counter[str] = Counter()
         rows = valid = invalid = adjustments = 0
@@ -185,7 +198,7 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
             silver.writeheader()
             for index, row in enumerate(source_rows(bronze), start=1):
                 rows += 1
-                parsed, errors = normalize(row, index, zones)
+                parsed, errors = normalize(row, index, zones, expected_month)
                 if errors:
                     invalid += 1
                     reasons.update(errors)
@@ -207,10 +220,14 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
                 gold.writerow([hour, zone, count])
 
         gold_total = sum(counts.values())
+        if source_provenance is not None and "parquet_records" in source_provenance:
+            if rows != source_provenance["parquet_records"]:
+                raise RuntimeError("Processed row count differs from Parquet metadata")
         if rows != valid + invalid or gold_total != valid:
             raise RuntimeError("Row reconciliation failed")
         json_write(staging / "quality_report.json", {
             "source_kind": source_kind,
+            "requested_month": expected_month,
             "input_records": rows,
             "accepted_records": valid,
             "quarantined_records": invalid,
@@ -224,6 +241,7 @@ def run_pipeline(source: Path, lookup: Path, output: Path, *, source_kind: str) 
                      for f in staging.rglob("*") if f.is_file()}
         json_write(staging / "manifest.json", {
             "run_id": run_id, "pipeline_version": __version__, "source_kind": source_kind,
+            "requested_month": expected_month, "source_provenance": source_provenance,
             "source_file": source.name, "source_sha256": source_hash,
             "lookup_file": lookup.name, "lookup_sha256": lookup_hash,
             "artifact_sha256": artifacts,
